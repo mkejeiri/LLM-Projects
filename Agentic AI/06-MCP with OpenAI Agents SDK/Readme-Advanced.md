@@ -143,7 +143,7 @@ set_default_openai_client(client, use_for_tracing=False)
 set_default_openai_api('chat_completions')
 ```
 
-**Why OpenRouter?** The original course uses `OPENAI_API_KEY` directly. We swap in OpenRouter for cost savings and model flexibility while preserving OpenAI tracing. The key configuration:
+**Why OpenRouter?** By default OpenAI SDK uses `OPENAI_API_KEY` directly. We swap in OpenRouter for cost savings and model flexibility while preserving OpenAI tracing. The key configuration:
 - `set_default_openai_client(client, use_for_tracing=False)` — routes LLM calls to OpenRouter, tracing to OpenAI
 - `set_default_openai_api('chat_completions')` — required because OpenRouter doesn't implement the `/v1/responses` endpoint
 
@@ -828,6 +828,20 @@ Following the pattern of `accounts_client.py`, build a custom client for your da
 6. **FastMCP makes server creation easy**: `@mcp.tool()` decorator + docstrings = complete tool schema.
 7. **Security = same as pip install**: Vet MCP servers the same way you vet any open-source dependency.
 8. **Resources are useful but niche**: The SDK auto-handles tools but not resources — you need a custom client for those.
+
+---
+
+## Project Code — `./code/`
+
+All Python modules demonstrated in this course are available in the [`./code/`](./code/) folder with detailed inline comments:
+
+| File | Role |
+|------|------|
+| [`accounts.py`](./code/accounts.py) | Core business logic — Account model, buy/sell shares, P&L calculations |
+| [`accounts_server.py`](./code/accounts_server.py) | MCP Server — wraps business logic with FastMCP (`@mcp.tool`, `@mcp.resource`) |
+| [`accounts_client.py`](./code/accounts_client.py) | MCP Client — connects to the server, lists tools, calls tools, reads resources |
+| [`database.py`](./code/database.py) | SQLite persistence layer — accounts, logs, and market data cache |
+| [`market.py`](./code/market.py) | Stock price fetching — Polygon.io API with EOD/realtime/random fallback |
 
 ---
 
