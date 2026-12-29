@@ -244,6 +244,36 @@ async with MCPServerStdio(params=files_params, client_session_timeout_seconds=60
             print(result.final_output)
 ```
 
+### Remote MCP server
+
+Every server so far has been local: we gave `MCPServerStdio` a command, it spawned the server as a subprocess on your machine, and they talked over stdin and stdout. Plenty of MCP servers instead run as a hosted service you reach over HTTP. You connect to one of those with `MCPServerStreamableHttp` and a URL, with nothing to spawn and nothing to install.
+
+This is the Context7 is a hosted server that looks up current documentation for libraries, a neat way to hand an agent facts that are newer than its training. We ask a question with no help first, then give the agent Context7 and ask again.
+
+
+```python
+from agents.mcp import MCPServerStreamableHttp
+question = """
+In the SandboxAgents feature added to the OpenAI Agents SDK in 2026, what is the Manifest object for?
+Be accurate. If you don't know the answer, don't guess. State that you don't know.
+"""
+# assignment 1
+agent = Agent(name="Expert", instructions="Answer the question.", model="openai/gpt-5.4-mini")
+result = await Runner.run(agent, question)
+print(result.final_output)
+
+
+# assignment 2
+params = {"url": "https://mcp.context7.com/mcp", "timeout": 60}
+
+async with MCPServerStreamableHttp(name="Context7", params=params) as server:
+    agent = Agent(name="Expert", instructions="Use Context7 to answer the question.", mcp_servers=[server], model="openai/gpt-5.4-mini")
+    result = await Runner.run(agent, question)
+
+print(result.final_output)
+```
+
+
 **What happens behind the scenes**:
 1. SDK spawns both MCP servers as child processes
 2. SDK queries each server for available tools
