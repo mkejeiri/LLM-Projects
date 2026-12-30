@@ -6,13 +6,14 @@ The Model Context Protocol (MCP), introduced by Anthropic (first announced late 
 
 MCP is not a framework. It is not a new paradigm. It is a **protocol** — a standard that enables frictionless sharing and consumption of tools across agents, hosts, and providers. Its power comes entirely from **adoption**: thousands of tools are now available through this single interface, making it trivial to equip any agent with rich capabilities without writing custom integration code.
 
-**What this document covers** (the MCP course, three labs):
+**What this document covers** (the MCP course, four labs):
 
 | Lab | Theme | What you do |
 |---|---|---|
 | [Lab 1](#lab-1-using-mcp-servers-with-openai-agents-sdk) | Consuming servers | Fetch, Playwright and Filesystem servers through `MCPServerStdio`, plus a remote server over streamable HTTP |
 | [Lab 2](#lab-2-building-your-own-mcp-server-and-client) | Building servers | Wrap a trading-accounts system in FastMCP, then write the MCP client by hand to reach resources |
 | [Lab 3](#lab-3-context-engineering-with-mcp) | Context engineering | Four context sources — long-term memory, web search, agentic RAG, a live market data integration |
+| [Lab 4](#lab-4-the-capstone--autonomous-traders) | The capstone | Autonomous Traders: four trader agents, a researcher each, six MCP servers, a dashboard |
 
 ---
 
@@ -1214,6 +1215,599 @@ Browse an MCP marketplace ([glama.ai/mcp](https://glama.ai/mcp) or [smithery.ai]
 
 ---
 
+## Lab 4: The Capstone — Autonomous Traders
+
+An equity trading simulation: four trader agents, each with a researcher, powered by six MCP servers and their tools and resources.
+
+> ### ⚠️ Do not use this for actual trading decisions
+> Fake accounts, educational project. Neither the author of the course nor the models are authorized financial professionals. The agents generate *plausible* trade rationales, which is not the same thing as *good* trades — that gap is the whole lesson of this lab.
+
+### Why this project
+
+| Feature | Why it matters |
+|---|---|
+| **Applied to a vertical** | Most agent demos are either technical (coding agents) or general (a sidekick). This one targets financial services specifically — and a variation of it probably targets your industry. |
+| **Six MCP servers, 17 tools** | A realistic capability surface. It used to be nearer 40 tools; Massive's higher-level API-exploration tools cut that without losing capability. |
+| **Both orchestration styles** | LLM orchestration (the trader chooses when to call the researcher, via `as_tool`) and code orchestration (the floor runs four traders on a timer, via `asyncio.gather`). |
+| **Real autonomy** | The agents choose what to trade and can rewrite their own strategies. |
+| **Measurable outcomes** | Unusually for an agent system, success has a number attached: the portfolio value. |
+| **Shared history** | The accounts logic came from the CrewAI agent team (CrewAI module), the server from Lab 2, the memory and search servers from Lab 3. |
+
+### The architecture
+
+![Trading floor architecture](./img/trading-floor-architecture.png)
+
+```
+                        trading_floor.py  (code orchestration: 4 traders, on a timer)
+                                 │
+         ┌───────────────┬───────┴───────┬───────────────┐
+      Warren          George            Ray           Cathie        ← Trader agents
+     (Patience)       (Bold)        (Systematic)      (Crypto)
+         │
+         ├── MCP: accounts_server.py   (balance, holdings, buy, sell, strategy + resources)
+         ├── MCP: push_server.py       (push notification)
+         ├── MCP: market data          (Massive, or our simulated server)
+         └── TOOL: Researcher ─────────► Researcher agent   (LLM orchestration, via as_tool)
+                                              ├── MCP: mcp-server-fetch   (read a web page)
+                                              ├── MCP: tavily-mcp         (web search)
+                                              └── MCP: mcp-memory-libsql  (knowledge graph, per trader)
+```
+
+Four traders, one researcher each, six MCP servers per trader, 17 tools.
+
+**On naming the agents "Trader" and "Researcher"**: this looks like the trap of copying a human org chart, and it isn't. These two agents exist because they need genuinely different prompts and genuinely different tools — one reads accounts and executes trades, the other reads the web and keeps a knowledge graph. Splitting them keeps each context small and each mission unambiguous. The architecture came out of experimentation, not a diagram drawn up front. Try the one-agent-with-all-17-tools version and compare; that comparison is the exercise.
+
+### Setup
+
+```python
+from dotenv import load_dotenv
+import json
+from contextlib import AsyncExitStack
+from openai import AsyncOpenAI
+import os
+from agents import Runner, trace, add_trace_processor, set_default_openai_client, set_default_openai_api
+from IPython.display import Markdown, display
+from backend.market import get_share_price
+from backend.accounts import Account
+from backend.accounts_client import read_accounts_resource
+from backend.reset import reset_traders
+from backend.mcp_servers import trader_mcp_servers, researcher_mcp_servers
+from backend.traders import get_researcher, get_researcher_tool, Trader
+from backend.tracers import LogTracer
+
+load_dotenv(override=True)
+client = AsyncOpenAI(api_key=os.environ['OPENROUTER_API_KEY'], base_url=os.environ['OPENROUTER_BASE_URL'])
+set_default_openai_client(client, use_for_tracing=True)
+set_default_openai_api('chat_completions')
+```
+
+Plus the Windows stderr fix from Lab 3, unchanged. Note that the whole system is a package — in the course it is `backend/`; in this repo's [`./code/`](./code/) folder the same modules sit flat next to the Lab 2 and Lab 3 files, so imports read `from traders import Trader` rather than `from backend.traders import Trader`.
+
+You need a `TAVILY_API_KEY` for this lab, because the researcher searches with Tavily. Everything else is optional.
+
+---
+
+### Market data: `market.py`
+
+```python
+get_share_price("AAPL")
+# → 343.4
+```
+
+No agents involved. `get_share_price` hits Massive (ex-Polygon.io) when `MASSIVE_API_KEY` is set and falls back to a simulator otherwise, so the floor runs either way. Two details worth knowing:
+
+- **Prices are cached in SQLite.** Massive's free plan allows five calls a minute. A live price is reused for a minute, a closing price for an hour.
+- **The simulator is deterministic.** `market_simulator.py` derives a price from the ticker and the timestamp with smooth value noise, so the same inputs always produce the same price and it wanders gently rather than jumping. Simulated prices that teleport would make portfolio charts meaningless.
+
+### The traders' accounts: `reset.py`
+
+```python
+# reset_traders()        ← ⚠️ commented out on purpose
+warren = Account.get("Warren")
+print("Balance:", warren.balance)
+print("Strategy:", warren.get_strategy())
+```
+
+```
+Balance: 10000.0
+Strategy: (empty until you reset)
+```
+
+> **Run `reset_traders()` exactly once.** It wipes balance, holdings and the entire transaction history. The notebook keeps the call commented out so that a year of accumulated trades is not erased by someone re-running cells from the top. Uncomment it for your first run, then comment it straight back.
+
+Four accounts, $10,000 each, and a strategy written as a **paragraph of English** — no risk slider, no allocation table:
+
+| Trader | Role model | Strategy, in brief |
+|---|---|---|
+| **Warren** (Patience) | Warren Buffett | Value investing. Quality companies below intrinsic value, held through fluctuations, fundamentals over momentum. |
+| **George** (Bold) | George Soros | Aggressive macro. Contrarian bets on geopolitical and economic mispricings, decisive timing. |
+| **Ray** (Systematic) | Ray Dalio | Systematic and principles-based. Broad diversification, risk parity, attention to central bank policy and cycles. |
+| **Cathie** (Crypto) | Cathie Wood | Disruptive innovation, concentrated in crypto ETFs. High volatility accepted for high potential return. |
+
+The strategy is stored on the account, read back through an MCP **resource** at the start of every run, and interpolated into the prompt. That is the entire mechanism — which is also why a trader can later rewrite its own strategy with the `change_strategy` tool. Cathie's "crypto ETFs" constraint shows the design working within the tools rather than around them: the accounts server trades equities only, so exposure to another market means buying an ETF that tracks it.
+
+---
+
+### The six MCP servers: `mcp_servers.py`
+
+Prompts live in `templates.py`, MCP servers live in `mcp_servers.py`, and neither file contains agent logic. In an agentic system the prompts and the servers *are* the design, so collecting each in one place means you can read the whole capability surface on one screen and swap Playwright in for Fetch in two lines.
+
+```python
+import os
+from pathlib import Path
+from dotenv import load_dotenv
+from agents.mcp import MCPServerStdio, create_static_tool_filter
+from .market import massive_api_key
+
+load_dotenv(override=True)
+
+PROJECT_DIR = str(Path(__file__).resolve().parent.parent)   # servers run from the project root
+tavily_env = {"TAVILY_API_KEY": os.getenv("TAVILY_API_KEY")}
+TIMEOUT = 120    # generous: cold uvx/npx installs can take a minute between them
+
+# Market data: Massive's own server with a key, our simulated server without one.
+if massive_api_key:
+    market_params = {
+        "command": "uvx",
+        "args": ["--with", "mcp<2",
+                 "--from", "git+https://github.com/massive-com/mcp_massive@v0.10.0",
+                 "mcp_massive"],
+        "env": {"MASSIVE_API_KEY": massive_api_key},
+    }
+else:
+    market_params = {"command": "uv", "args": ["run", "-m", "backend.market_server"], "cwd": PROJECT_DIR}
+
+
+def trader_mcp_servers() -> list[MCPServerStdio]:
+    """The trader's MCP servers: our Accounts server, Push Notification and Market data."""
+    params = [
+        {"command": "uv", "args": ["run", "-m", "backend.accounts_server"], "cwd": PROJECT_DIR},
+        {"command": "uv", "args": ["run", "-m", "backend.push_server"], "cwd": PROJECT_DIR},
+        market_params,
+    ]
+    return [MCPServerStdio(p, client_session_timeout_seconds=TIMEOUT) for p in params]
+
+
+def researcher_mcp_servers(name: str) -> list[MCPServerStdio]:
+    """The researcher's MCP servers: Fetch, Tavily web search and Memory."""
+    if not tavily_env["TAVILY_API_KEY"]:
+        raise ValueError("Add TAVILY_API_KEY to your .env file. Part 2 of Lab 3 has the steps.")
+    fetch = MCPServerStdio(
+        {"command": "uvx", "args": ["--with", "mcp<2", "mcp-server-fetch"]},
+        client_session_timeout_seconds=TIMEOUT,
+    )
+    search = MCPServerStdio(
+        {"command": "npx", "args": ["-y", "tavily-mcp@latest"], "env": tavily_env},
+        client_session_timeout_seconds=TIMEOUT,
+        # Tavily also offers extract, crawl, map and deep research. The researcher
+        # only needs plain search — curating tools is context engineering.
+        tool_filter=create_static_tool_filter(allowed_tool_names=["tavily_search"]),
+    )
+    memory = MCPServerStdio(
+        {"command": "npx", "args": ["-y", "mcp-memory-libsql"],
+         "env": {"LIBSQL_URL": f"file:./memory/{name}.db"}},   # ← one database PER TRADER
+        client_session_timeout_seconds=TIMEOUT,
+    )
+    return [fetch, search, memory]
+```
+
+| # | Server | Runtime | Whose | Notes |
+|---|---|---|---|---|
+| 1 | `accounts_server.py` | `uv` (ours) | Trader | 5 tools + 2 resources, from Lab 2 |
+| 2 | `push_server.py` | `uv` (ours) | Trader | 1 tool: Pushover notification |
+| 3 | `mcp_massive` / `market_server.py` | `uvx` / `uv` | Trader | Live or simulated prices |
+| 4 | `mcp-server-fetch` | `uvx` | Researcher | Read a page as markdown |
+| 5 | `tavily-mcp@latest` | `npx` | Researcher | Filtered to `tavily_search` |
+| 6 | `mcp-memory-libsql` | `npx` | Researcher | Knowledge graph, per trader |
+
+Four design decisions are visible in that file:
+
+1. **Functions, not module constants.** `trader_mcp_servers()` returns *unstarted* `MCPServerStdio` objects. Entering one spawns a child process, exiting it kills the process, so the caller must own the lifetime — see `AsyncExitStack` in `traders.py`.
+2. **A per-trader memory database.** `memory/warren.db`, `memory/george.db`, and so on. One shared graph would leak Cathie's crypto notes into Warren's value research and converge all four strategies — the opposite of the competition we want. This is the only reason `researcher_mcp_servers` takes a name.
+3. **libSQL instead of the JSON knowledge graph from Lab 3.** Four researchers run concurrently, and concurrent writers to one JSON file corrupt it. A SQL-backed store handles that properly.
+4. **Fail fast on a missing key.** Without the `ValueError`, Tavily's server would start, advertise its tools, and then fail on the first search — halfway into a trading run.
+
+```python
+from agents import Agent, RunContextWrapper
+servers = trader_mcp_servers() + researcher_mcp_servers("Warren")
+count = 0
+dummy_context = RunContextWrapper(context=None)
+dummy_agent = Agent(name="temp")
+
+for server in servers:
+    async with server:
+        tools = await server.list_tools(run_context=dummy_context, agent=dummy_agent)
+        count += len(tools)
+print(f"We have {len(servers)} MCP servers, and {count} tools")
+```
+
+```
+We have 6 MCP servers, and 17 tools
+```
+
+Run this first after setup: it proves every server installs and starts on your machine. Expect roughly 37 seconds the first time while `uvx` and `npx` download packages, and near-instant afterwards.
+
+> Current SDK versions (0.3.x) accept an optional run context and agent on `list_tools`; passing throwaway ones mirrors what the SDK does internally during a real run. `await server.list_tools()` works too.
+
+---
+
+### The prompts: `templates.py`
+
+Five functions, no logic. They are functions rather than constants so that each call re-renders `datetime.now()` — a floor running for days must never tell the model it is still Monday.
+
+```python
+# The market note is interpolated into every prompt that mentions market data,
+# because the prompt has to match the tools the agent actually has.
+if massive_api_key:
+    note = ("You have access to live market data tools; use them to look up share prices, trends, "
+            "technical indicators and fundamentals. When the market is closed, snapshot prices can "
+            "be 0. Use the last trade or the previous day's close instead.")
+else:
+    note = ("You have access to a market data tool; use your lookup_share_price tool to get the "
+            "current share price for any symbol.")
+```
+
+| Function | Goes to | Job |
+|---|---|---|
+| `researcher_instructions()` | Researcher, system | Search repeatedly, summarize, fall back to fetch on rate limits, read **and** write the knowledge graph |
+| `research_tool()` | **Trader**, tool description | The only thing the trader knows about the researcher |
+| `trader_instructions(name)` | Trader, system | Identity, account name, tool inventory, push-then-appraise |
+| `trade_message(...)` | Trader, user | "Find new opportunities" |
+| `rebalance_message(...)` | Trader, user | "Review what you hold" |
+
+Several lines in these prompts are scar tissue from observed failures, and they are the most instructive part of the file:
+
+- **`"Do not use the 'get company news' tool; use the research tool instead"`** — the market data server has its own news tool, which dumps raw headlines into the context. The researcher returns a digest.
+- **`"Check the share price and your available cash before buying, and size each position so its total cost stays within your balance"`** — agents cheerfully attempt trades they cannot afford and then burn turns on the rejection.
+- **`"You do not need to rebalance your portfolio; you will be asked to do so later"`** — one job per run keeps turn counts bounded and behaviour legible.
+- **`"Review how your past trades have actually performed, and update your strategy"`** — the evaluation loop. Plausible rationales are not good trades, and making the agent examine its own results is the only way to close that gap.
+- **The trader's name appears three times** in `trader_instructions`. Every account tool takes an account name as its first argument and the agent has no other way to know which account is its own. Repetition is what keeps Warren out of George's account.
+
+```python
+def research_tool():
+    return "This tool researches online for news and opportunities, \
+either based on your specific request to look into a certain stock, \
+or generally for notable financial news and opportunities. \
+Describe what kind of research you're looking for."
+```
+
+That string is the highest-leverage text in the project. The trader's LLM never sees the researcher's instructions, its tools or its memory — only this description. Everything the trader decides about *whether* to research and *what* to ask for comes from these four lines.
+
+---
+
+### The Researcher
+
+```python
+async with AsyncExitStack() as stack:
+    servers = [await stack.enter_async_context(server) for server in researcher_mcp_servers("Warren")]
+    researcher = await get_researcher(servers, "openai/gpt-5.4-mini")
+    with trace("Researcher"):
+        result = await Runner.run(researcher, "What's the latest news on Amazon?", max_turns=30)
+display(Markdown(result.final_output))
+```
+
+`AsyncExitStack` is the idiom that makes three `async with` blocks into one line — and six, later. Each `enter_async_context` spawns a server and registers its teardown; leaving the stack closes them all in reverse order, whether the run succeeded or raised.
+
+The answer (abridged) after about 40 seconds:
+
+```
+Here's the latest on Amazon (AMZN) from recent December 2026 coverage:
+
+- Big theme: AI spending and AWS strategy. New chip and model announcements from re:Invent;
+  Trainium4 expected to deliver much higher compute than Trainium3; a coding-focused model, Ergo.
+- Market reaction: investors worried about the cost of the AI buildout, with a sharp swing in
+  free cash flow from heavy data center and chip spending.
+- Growth: AWS remains the major engine, with advertising, retail and logistics supporting.
+- Automation: delivery robots being tested in Austin, expanded ultrafast delivery.
+- Analyst tone: constructive on AI/robotics margins long term, cautious on capex and cloud competition.
+```
+
+The trace shows the order of operations: a Tavily search first, then a lookup in its own knowledge graph, then several fetches of specific pages, then the summary. Nobody told it that sequence — the researcher chose it. Equip it with Playwright instead of Fetch and you would watch browser windows open.
+
+#### Wrapping the researcher as a tool
+
+```python
+researcher_tool = await get_researcher_tool(researcher_mcp_servers("Warren"), "openai/gpt-5.4-mini")
+print("Tool name:", researcher_tool.name)
+print("Description:", researcher_tool.description)
+```
+
+```
+Tool name: Researcher
+Description: This tool researches online for news and opportunities, either based on your specific
+request to look into a certain stock, or generally for notable financial news and opportunities.
+Describe what kind of research you're looking for.
+```
+
+```python
+async def get_researcher_tool(mcp_servers, model_name) -> Tool:
+    researcher = await get_researcher(mcp_servers, model_name)
+    return researcher.as_tool(
+        tool_name="Researcher", tool_description=research_tool(), max_turns=MAX_TURNS
+    )
+```
+
+`as_tool` is the whole mechanism: the SDK takes an agent and produces a tool whose parameter is a plain text request and whose implementation is a nested `Runner.run` of that agent. To the trader it looks exactly like `get_balance` — one more callable with a name and a description.
+
+> **Agent-as-tool vs handoff.** A tool call *returns*: the trader asks, the researcher answers, the trader keeps control and carries on with the reply in hand. A handoff would transfer the entire conversation to the researcher and never come back. We want an answer, not a transfer.
+
+---
+
+### The Trader: `traders.py`
+
+#### Model routing
+
+```python
+# A missing key becomes "not-set" rather than None: the OpenAI client raises on a
+# None key, which would make this module unimportable for anyone who has an
+# OpenRouter key but no DeepSeek, xAI or Google account — and an explicit
+# placeholder stops the library sending your OpenAI key to another provider.
+openrouter_client = AsyncOpenAI(base_url=OPENROUTER_BASE_URL, api_key=openrouter_api_key or "not-set")
+deepseek_client = AsyncOpenAI(base_url=DEEPSEEK_BASE_URL, api_key=deepseek_api_key or "not-set")
+grok_client = AsyncOpenAI(base_url=GROK_BASE_URL, api_key=grok_api_key or "not-set")
+gemini_client = AsyncOpenAI(base_url=GEMINI_BASE_URL, api_key=google_api_key or "not-set")
+
+
+def get_model(model_name: str):
+    if "/" in model_name:               # "openai/gpt-5.4-mini" → OpenRouter
+        return OpenAIChatCompletionsModel(model=model_name, openai_client=openrouter_client)
+    elif "deepseek" in model_name:      # "deepseek-v4-flash"   → DeepSeek directly
+        return OpenAIChatCompletionsModel(model=model_name, openai_client=deepseek_client)
+    elif "grok" in model_name:          # "grok-4.3"            → xAI directly
+        return OpenAIChatCompletionsModel(model=model_name, openai_client=grok_client)
+    elif "gemini" in model_name:        # "gemini-3.5-flash"    → Google directly
+        return OpenAIChatCompletionsModel(model=model_name, openai_client=gemini_client)
+    else:
+        return model_name               # plain string → the SDK's default client
+```
+
+Four providers, one SDK class, because all four speak the OpenAI chat-completions wire format — only the base URL and the key differ. Routing by string shape keeps provider details out of every call site. Prefer the `provider/model` form unless you have a reason not to: one OpenRouter key then reaches every model, and `USE_MANY_MODELS` needs no extra accounts.
+
+#### The class
+
+```python
+class Trader:
+    def __init__(self, name: str, lastname="Trader", model_name="gpt-5.4-mini"):
+        self.name = name              # account name — the only link to its money
+        self.lastname = lastname      # display label for the dashboard
+        self.agent = None             # rebuilt every run: agents hold MCP servers,
+        self.model_name = model_name  # and those servers are short-lived
+        self.do_trade = True          # alternates trade / rebalance, flipped in run()
+
+    async def create_agent(self, trader_mcp_servers, researcher_mcp_servers) -> Agent:
+        tool = await get_researcher_tool(researcher_mcp_servers, self.model_name)
+        self.agent = Agent(
+            name=self.name,
+            instructions=trader_instructions(self.name),
+            model=get_model(self.model_name),
+            tools=[tool],                       # ← the researcher, as a tool
+            mcp_servers=trader_mcp_servers,     # ← accounts, push, market
+        )
+        return self.agent
+```
+
+Note the asymmetry: the researcher's servers reach the trader *only* through the researcher tool. The trader cannot search the web itself, and the researcher cannot touch an account. Capability boundaries are drawn by deciding which servers go to which agent.
+
+```python
+    async def get_account_report(self) -> str:
+        account = await read_accounts_resource(self.name)
+        account_json = json.loads(account)
+        account_json.pop("portfolio_value_time_series", None)   # ← trim before spending context
+        return json.dumps(account_json)
+```
+
+Two things happen in those four lines. The account is read through an MCP **resource** rather than a tool, because a summary is context rather than an action — and resources are the half of MCP the Agents SDK does not expose automatically, which is why `accounts_client.py` exists at all. Then the portfolio time series is dropped: hundreds of numbers the model cannot use and would be charged for. Trimming context before it is spent is the entire job.
+
+```python
+    async def run_agent(self, trader_mcp_servers, researcher_mcp_servers):
+        self.agent = await self.create_agent(trader_mcp_servers, researcher_mcp_servers)
+        account = await self.get_account_report()
+        strategy = await read_strategy_resource(self.name)   # re-read: the agent can rewrite it
+        message = (trade_message(self.name, strategy, account) if self.do_trade
+                   else rebalance_message(self.name, strategy, account))
+        await Runner.run(self.agent, message, max_turns=MAX_TURNS)
+
+    async def run_with_mcp_servers(self):
+        async with AsyncExitStack() as stack:
+            trader_servers = [await stack.enter_async_context(s) for s in trader_mcp_servers()]
+            researcher_servers = [await stack.enter_async_context(s)
+                                  for s in researcher_mcp_servers(self.name)]
+            await self.run_agent(trader_servers, researcher_servers)
+
+    async def run_with_trace(self):
+        trace_name = f"{self.name}-trading" if self.do_trade else f"{self.name}-rebalancing"
+        trace_id = make_trace_id(f"{self.name.lower()}")     # the name is hidden in the ID
+        with trace(trace_name, trace_id=trace_id):
+            await self.run_with_mcp_servers()
+
+    async def run(self):
+        try:
+            await self.run_with_trace()
+        except Exception as e:
+            print(f"Error running trader {self.name}: {e}")
+            write_log(self.name, "error", f"{type(e).__name__}: {e}")
+        self.do_trade = not self.do_trade
+```
+
+`run()` never raises, and that is deliberate. Four traders run concurrently under `asyncio.gather` on an hourly loop; one of them hitting a rate limit or a dead server must not take down the floor. The error is printed *and* written to the log table so it appears in the dashboard next to that trader. The flag flips even on failure, so a persistently broken trader alternates rather than retrying the same failing mode forever.
+
+---
+
+### Observability: `tracers.py`
+
+The SDK already traces to platform.openai.com. Excellent for debugging, useless for a dashboard — it is someone else's web page and we cannot query it. `LogTracer` plugs into the same stream and writes a copy of every event into our SQLite `logs` table.
+
+The problem: four traders run concurrently and every span arrives on one shared stream with no "which trader was this?" field. The solution is a nice hack — trace IDs are ours to choose, so the trader's name is smuggled inside the ID:
+
+```python
+def make_trace_id(tag: str) -> str:
+    """trace_warren0k3p9xq2m8vn4rt7wz1cy5hb
+            ^^^^^^ ^ ^^^^^^^^^^^^^^^^^^^^^
+            name  sep  random padding (total after 'trace_' is exactly 32 chars)"""
+    tag += "0"
+    pad_len = 32 - len(tag)
+    random_suffix = ''.join(secrets.choice(ALPHANUM) for _ in range(pad_len))
+    return f"trace_{tag}{random_suffix}"
+
+
+class LogTracer(TracingProcessor):
+    def get_name(self, trace_or_span: Trace | Span) -> str | None:
+        """Recover the trader's name — or None for traces we did not mint,
+        which is how notebook traces are ignored instead of writing junk rows."""
+        name = trace_or_span.trace_id.split("_")[1]
+        return name.split("0")[0] if '0' in name else None
+
+    def on_span_start(self, span) -> None:
+        name = self.get_name(span)
+        type = span.span_data.type if span.span_data else "span"
+        if name:
+            message = "Started"
+            if span.span_data:
+                if span.span_data.type:
+                    message += f" {span.span_data.type}"
+                if hasattr(span.span_data, "name") and span.span_data.name:
+                    message += f" {span.span_data.name}"
+                if hasattr(span.span_data, "server") and span.span_data.server:
+                    message += f" {span.span_data.server}"
+            if span.error:
+                message += f" {span.error}"
+            write_log(name, type, message)
+```
+
+Names are lowercase letters, so the first `0` separates the name from the random padding. Every span inherits its trace's ID, so the attribution works for nested spans too — including the researcher's, which is how the dashboard shows a trader's research steps. Note the `hasattr` probing: `span_data` varies by span type (`.server` exists only on MCP spans), and reading an attribute blindly would crash the tracer and take the run with it.
+
+### One trader, end to end
+
+```python
+add_trace_processor(LogTracer())          # register once per process: it is a global sink
+warren = Trader("Warren", "Patience", "openai/gpt-5.4-mini")
+await warren.run()
+```
+
+```python
+resources = await read_accounts_resource("Warren")
+info = json.loads(resources)
+print(info["transactions"][-1] if info["transactions"] else "No trades yet")
+```
+
+What actually happened on the recorded run: Warren thought for 57 seconds and **decided not to trade**, because its cash balance was thin relative to its existing exposure and it did not want to sell anything it held. That is a decision, not a failure — and the news arrived by push notification before the cell finished: *"No trades executed due to limited cash relative to exposure"*, with a portfolio summary attached.
+
+The trace tells the full story of a single run:
+
+| Step | What the trace shows |
+|---|---|
+| 1 | `get_balance` and `get_holdings` on the accounts server |
+| 2 | The `Researcher` tool is called — a nested agent run begins |
+| 3 | Three Tavily searches, four page fetches |
+| 4 | `create_entities` on the knowledge graph: the research is kept |
+| 5 | Market data calls, including financial ratios from Massive's API |
+| 6 | `push` — the summary to the phone |
+
+Six MCP servers, 17 tools, one nested agent, some of it in parallel, about 40 seconds of wall clock. Worth reading through properly at least once.
+
+> **"No trades yet" in the notebook output** means the account was reset and this was a first run that declined to trade. Nothing is broken. Check the push notification and the trace before assuming otherwise.
+
+---
+
+### The whole team, on a loop: `trading_floor.py`
+
+```python
+RUN_EVERY_N_MINUTES = int(os.getenv("RUN_EVERY_N_MINUTES", "60"))
+RUN_EVEN_WHEN_MARKET_IS_CLOSED = os.getenv("RUN_EVEN_WHEN_MARKET_IS_CLOSED", "false").strip().lower() == "true"
+USE_MANY_MODELS = os.getenv("USE_MANY_MODELS", "false").strip().lower() == "true"
+
+names = ["Warren", "George", "Ray", "Cathie"]
+lastnames = ["Patience", "Bold", "Systematic", "Crypto"]
+
+if USE_MANY_MODELS:
+    model_names = ["gpt-5.5", "deepseek-v4-flash", "gemini-3.5-flash", "grok-4.3"]
+    short_model_names = ["GPT 5.5", "DeepSeek V4", "Gemini 3.5 Flash", "Grok 4.3"]
+else:
+    model_names = ["gpt-5.4-mini"] * 4
+    short_model_names = ["GPT 5.4 mini"] * 4
+
+
+async def run_every_n_minutes():
+    add_trace_processor(LogTracer())
+    traders = create_traders()
+    while True:
+        if RUN_EVEN_WHEN_MARKET_IS_CLOSED or is_market_open():
+            await asyncio.gather(*[trader.run() for trader in traders])
+        else:
+            print("Market is closed, skipping run")
+        await asyncio.sleep(RUN_EVERY_N_MINUTES * 60)
+```
+
+That is the entire orchestration layer, and its shortness is the point. The schedule is fixed and known: four traders, every N minutes, in parallel. Routing that through an LLM would be slower, costlier, less reliable, and would decide nothing we had not already decided. Autonomy belongs where the judgement is — picking trades — not where the loop is.
+
+`asyncio.gather` runs all four concurrently rather than in sequence. Each starts six MCP servers and may call its researcher, so a pass has roughly **24 child processes alive at once** — worth knowing before you set `RUN_EVERY_N_MINUTES` to 1. The sleep comes *after* the run, so startup is immediate, and the interval is measured between the end of one pass and the start of the next rather than on a wall clock.
+
+| `.env` setting | Default | Effect |
+|---|---|---|
+| `RUN_EVERY_N_MINUTES` | `60` | How often the team runs |
+| `RUN_EVEN_WHEN_MARKET_IS_CLOSED` | `false` | Set true to trade at the weekend — useful for a demo |
+| `USE_MANY_MODELS` | `false` | False: all four on one model, so differences come only from strategy. True: four different models, a better race but a confounded comparison |
+
+### The dashboard
+
+The Gradio UI lives in a separate `demo/` package — Gradio front ends are prototype UIs, so they belong apart from the backend — and `app.py` launches it. `demo/ui.py` reads `Account` and `read_log` directly from the backend, which is how the trader panels, the P&L charts and the colour-coded activity log get their data.
+
+Two terminals:
+
+```bash
+# Terminal 1 — the dashboard
+cd 6_mcp
+uv run app.py
+
+# Terminal 2 — the engine
+cd 6_mcp
+uv run -m backend.trading_floor
+```
+
+What you see: four traders with their model and strategy label, a portfolio value chart each, a colour-coded log of generations, tool calls and MCP calls, current holdings, and recent transactions.
+
+On the recorded run — started more than a year earlier, run heavily at first and sporadically since — all four traders were up, with **George nearly tripling** his $10,000. Before reading too much into that: markets rose substantially over that period, and three of the four were heavily into Nvidia with the fourth in AMD and Qualcomm. Four agents that all piled into semiconductors during a semiconductor boom is not evidence of good prompting. Your freshly reset traders will start flat at $10,000 and may well dip first, because trading fees are charged.
+
+> ### ⚠️ Watch your API usage
+> The engine loops indefinitely, and each pass is four agents doing real research across six MCP servers. Stop it when you have seen enough.
+
+---
+
+### Lab 4 at a glance
+
+| Piece | File | Role |
+|---|---|---|
+| Prompts | `templates.py` | Every instruction and message, nothing else |
+| MCP servers | `mcp_servers.py` | All six servers, as parameters and builders |
+| Agents | `traders.py` | Researcher, researcher-as-tool, Trader class |
+| Observability | `tracers.py` | Mirrors SDK traces into our database |
+| Orchestration | `trading_floor.py` | Four traders, on a timer, in parallel |
+| Setup | `reset.py` | Four accounts, four strategies, run once |
+| Dashboard | `app.py` + `demo/ui.py` | Gradio front end over the same data |
+
+Patterns worth carrying forward:
+
+1. **Separate prompts, servers and logic into their own modules.** In an agentic system the prompts and the server list are the design; bury them in plumbing and you cannot iterate on them.
+2. **Choose your orchestrator per decision.** LLM where judgement is needed, code where the sequence is already known.
+3. **Agent-as-tool for collaboration that returns a value**, handoff for transferring a conversation.
+4. **Draw capability boundaries with server assignment.** The trader cannot search; the researcher cannot trade.
+5. **Give each agent its own memory** when you want independent behaviour, and pick a store that tolerates concurrent writers.
+6. **Trim context before you spend it.** Dropping the time series from the account JSON costs one line.
+7. **Build your own observability.** Vendor traces are for debugging; a trace processor writing to your own database is for everything else.
+8. **Let failures be local.** `run()` catches, logs and flips state, so one broken trader never stops the floor.
+9. **Close the evaluation loop.** Make the agent review how its past decisions actually performed — plausible output is not good output.
+
+### The capstone challenge
+
+This code is meant to be taken and made your own:
+
+- **Add MCP servers.** Playwright instead of Fetch for interactive browsing. Qdrant from Lab 3 as a second kind of memory. Anything from a marketplace that enriches the context.
+- **Rework `templates.py`.** The prompts are where most of the behaviour lives.
+- **Change the roster.** More traders, different strategies, different models per trader.
+- **Measure properly.** The portfolio value is a real number — use it to compare prompt variants, model choices, or one-agent-with-17-tools against this two-agent split.
+
+---
+
 ## MCP Ecosystem and Marketplaces
 
 ### Major Marketplaces
@@ -1281,6 +1875,22 @@ TAVILY_API_KEY=tvly-...
 # without it, market_server.py serves simulated prices instead
 MASSIVE_API_KEY=...
 
+# Lab 4 — Pushover notifications. OPTIONAL: the trader's push tool still
+# "succeeds" without these, the notification just never arrives
+PUSHOVER_USER=...
+PUSHOVER_TOKEN=...
+
+# Lab 4 — engine settings, all optional
+RUN_EVERY_N_MINUTES=60                   # how often the four traders run
+RUN_EVEN_WHEN_MARKET_IS_CLOSED=false     # true to trade at the weekend
+USE_MANY_MODELS=false                    # true gives each trader a different model
+
+# Lab 4 — only needed if USE_MANY_MODELS=true AND you use bare model names.
+# OpenRouter slugs ("provider/model") reach all of these with one key instead.
+# DEEPSEEK_API_KEY=...
+# GOOGLE_API_KEY=...
+# GROK_API_KEY=...
+
 # Optional: disable tracing entirely if you don't have an OpenAI key
 # OPENAI_AGENTS_DISABLE_TRACING=1
 ```
@@ -1341,6 +1951,10 @@ Following the pattern of `accounts_client.py`, build a custom client for your da
 10. **Hard capabilities arrive as params**: long-term memory, web search, a vector store and a market data feed were four dicts in Lab 3 — no retrieval, embedding or API client code.
 11. **Progressive disclosure beats tool sprawl**: tools that let an agent explore an API (`search_endpoints` → `call_api`) keep context small and decisions unambiguous. Find the balance empirically.
 12. **Keys belong in `env`, timeouts scale with the work**: 30s for a local file, 120s when the server downloads an embedding model on first use.
+13. **Split agents by prompt and tools, not by job title**: the Trader/Researcher split exists because the two need different instructions and different servers, not because trading desks are organized that way.
+14. **Pick the orchestrator per decision**: `as_tool` where judgement is needed, a `for` loop where the sequence is already known.
+15. **Build your own observability**: a `TracingProcessor` writing to your database turns vendor traces into a dashboard you control.
+16. **Make failures local**: a trader that catches, logs and moves on keeps the other three trading.
 
 ---
 
@@ -1357,6 +1971,14 @@ All Python modules demonstrated in this course are available in the [`./code/`](
 | [`market.py`](./code/market.py) | Stock price fetching — Polygon.io API with EOD/realtime/random fallback |
 | [`context_engineering.py`](./code/context_engineering.py) | **Lab 3 as a runnable program** — all four context sources (memory, search, agentic RAG, market integration) behind a CLI |
 | [`market_server.py`](./code/market_server.py) | Local simulated market MCP server — the fallback when `MASSIVE_API_KEY` is unset |
+| [`push_server.py`](./code/push_server.py) | **Lab 4** — MCP Server for Pushover notifications, one `push` tool |
+| [`mcp_servers.py`](./code/mcp_servers.py) | **Lab 4** — all six MCP servers: params, timeouts, the Tavily tool filter, per-trader memory |
+| [`templates.py`](./code/templates.py) | **Lab 4** — every prompt: researcher, trader, tool description, trade and rebalance messages |
+| [`traders.py`](./code/traders.py) | **Lab 4** — model routing, the Researcher, `as_tool` wrapping, and the `Trader` class |
+| [`tracers.py`](./code/tracers.py) | **Lab 4** — `LogTracer` and the trace-ID trick that attributes spans to a trader |
+| [`reset.py`](./code/reset.py) | **Lab 4** — creates the four traders and their strategies (run once) |
+| [`trading_floor.py`](./code/trading_floor.py) | **Lab 4** — the engine: four traders, in parallel, on a timer |
+| [`autonomous_traders.py`](./code/autonomous_traders.py) | **Lab 4 as a runnable tour** — every step of the capstone behind a CLI |
 
 ### Running the Lab 3 program
 
@@ -1375,6 +1997,26 @@ uv run context_engineering.py all                 # the whole lab, end to end
 
 The program mirrors the notebook cell for cell: the same params dicts, the same instructions, the same tool filter, the same nested context managers. It applies the Windows stderr fix and the OpenRouter client setup before spawning anything, creates `code/memory/` on first use, and fails with a clear message when `TAVILY_API_KEY` is missing rather than halfway through a run.
 
+### Running the Lab 4 capstone
+
+```bash
+cd code
+
+uv run autonomous_traders.py price AAPL       # market data, no agents involved
+uv run autonomous_traders.py reset            # ⚠️ create/WIPE the four accounts (asks to confirm)
+uv run autonomous_traders.py account Warren   # balance, holdings and strategy
+uv run autonomous_traders.py tools            # start all six servers, count the 17 tools
+uv run autonomous_traders.py research "What's the latest news on Amazon?"
+uv run autonomous_traders.py researcher-tool  # what the trader sees of the researcher
+uv run autonomous_traders.py trade Warren     # one full trading run
+uv run autonomous_traders.py report Warren    # read the account MCP resource
+uv run autonomous_traders.py floor            # the engine loop — Ctrl-C to stop
+```
+
+The modules are the course's `backend` package, flattened: `from traders import Trader` rather than `from backend.traders import Trader`, and servers are spawned by file path instead of `-m backend.x`. They share the Lab 2 and Lab 3 files in this folder — `accounts.py`, `accounts_server.py`, `accounts_client.py`, `database.py`, `market.py`, `market_server.py` — so the capstone runs on the same business logic documented earlier.
+
+Start with `tools` to confirm every server installs, then `reset` once, then `trade Warren`. Only `TAVILY_API_KEY` is required; without `MASSIVE_API_KEY` you get simulated prices, and without `PUSHOVER_*` the push tool reports success but nothing arrives.
+
 ---
 
 ## Source & References
@@ -1391,3 +2033,11 @@ The program mirrors the notebook cell for cell: the same params dicts, the same 
 - **Tavily search**: [tavily.com](https://www.tavily.com) — free tier, 1,000 searches/month
 - **Qdrant MCP server**: [github.com/qdrant/mcp-server-qdrant](https://github.com/qdrant/mcp-server-qdrant)
 - **Massive (ex-Polygon.io) market data**: [massive.com](https://www.massive.com) · [github.com/massive-com/mcp_massive](https://github.com/massive-com/mcp_massive)
+
+### Lab 4 — the capstone
+- **libSQL memory server**: [npmjs.com/package/mcp-memory-libsql](https://www.npmjs.com/package/mcp-memory-libsql) — knowledge graph backed by SQL, safe for concurrent writers
+- **Fetch server**: [github.com/modelcontextprotocol/servers/tree/main/src/fetch](https://github.com/modelcontextprotocol/servers/tree/main/src/fetch)
+- **Pushover**: [pushover.net](https://pushover.net) — push notifications, used by `push_server.py`
+- **Agents as tools**: [openai.github.io/openai-agents-python/tools/#agents-as-tools](https://openai.github.io/openai-agents-python/tools/#agents-as-tools)
+- **Tracing processors**: [openai.github.io/openai-agents-python/tracing](https://openai.github.io/openai-agents-python/tracing/) — the `TracingProcessor` interface behind `LogTracer`
+- **Gradio**: [gradio.app](https://www.gradio.app) — the dashboard in `demo/ui.py`
