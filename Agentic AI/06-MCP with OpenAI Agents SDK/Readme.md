@@ -6,7 +6,7 @@ The Model Context Protocol (MCP), introduced by Anthropic (first announced late 
 
 MCP is not a framework. It is not a new paradigm. It is a **protocol** — a standard that enables frictionless sharing and consumption of tools across agents, hosts, and providers. Its power comes entirely from **adoption**: thousands of tools are now available through this single interface, making it trivial to equip any agent with rich capabilities without writing custom integration code.
 
-**What this document covers** (the MCP course, four labs):
+**What this document covers** (the MCP course, five labs):
 
 | Lab | Theme | What you do |
 |---|---|---|
@@ -14,6 +14,7 @@ MCP is not a framework. It is not a new paradigm. It is a **protocol** — a sta
 | [Lab 2](#lab-2-building-your-own-mcp-server-and-client) | Building servers | Wrap a trading-accounts system in FastMCP, then write the MCP client by hand to reach resources |
 | [Lab 3](#lab-3-context-engineering-with-mcp) | Context engineering | Four context sources — long-term memory, web search, agentic RAG, a live market data integration |
 | [Lab 4](#lab-4-the-capstone--autonomous-traders) | The capstone | Autonomous Traders: four trader agents, a researcher each, six MCP servers, a dashboard |
+| [Lab 5](#lab-5-observability-the-feedback-loop-and-a-production-frontend) | Shipping it | Custom tracing, strategies that rewrite themselves, and a FastAPI + TypeScript frontend |
 
 ---
 
@@ -1808,6 +1809,410 @@ This code is meant to be taken and made your own:
 
 ---
 
+## Lab 5: Observability, the Feedback Loop, and a Production Frontend
+
+The finale. The traders, the six MCP servers and the database are all unchanged from Lab 4 — this lab is about the three things that turn a working agent system into one you can operate: seeing what it does, letting it learn from results, and putting a real frontend in front of it.
+
+### Improvement 1: Observability
+
+The live activity log in each trader panel is your own work, not a feature of the SDK. `tracers.py` defines `LogTracer`, a `TracingProcessor` that writes every span to the database as the trader runs, registered once with `add_trace_processor(LogTracer())`. The API reads those rows back and the frontend colours them by type, so the thinking you watch scroll past comes straight from the SDK's trace stream, captured by your own processor.
+
+The full mechanism — including the trace-ID trick that attributes concurrent spans to the right trader — is in [the Lab 4 section](#observability-tracerspy). What Lab 5 adds is the far end of that pipeline:
+
+```
+SDK span → LogTracer → SQLite logs table → GET /api/traders/{name}/logs → browser
+```
+
+The colour mapping lives server-side, in `api.py`, because what a log type *means* is the backend's business:
+
+| Log type | Colour | What it marks |
+|---|---|---|
+| `trace` | sky blue | a trace starting or ending |
+| `agent` | cyan | an agent run, including the nested researcher |
+| `function` | green | a tool call |
+| `generation` | yellow | an LLM generation |
+| `response` | magenta | a model response |
+| `account` | red | account activity: buy, sell, strategy change |
+| `error` | orange | a failed run, written by `Trader.run()` |
+
+### Improvement 2: Evaluation and feedback
+
+Each trader's strategy is displayed at the top of its panel, and the traders are not locked into it. `change_strategy` is one of their tools, defined in `accounts_server.py`, and their instructions tell them to examine how their trades have actually performed and fold those lessons back into the strategy:
+
+```python
+# templates.py — in rebalance_message
+"""You also have a tool to change your strategy. Look at how your holdings have actually
+performed and fold those lessons into your strategy so it improves over time; you can
+evolve or even switch it whenever you wish."""
+```
+
+```python
+# accounts.py — the tool behind it
+def change_strategy(self, strategy: str) -> str:
+    """Update the investment strategy."""
+    self.strategy = strategy
+    self.save()
+    write_log(self.name, "account", f"Changed strategy")
+    return "Changed strategy"
+```
+
+When a trader does this you see two things in the dashboard: the strategy text at the top of the panel rewrites itself, and a red `account` line saying "Changed strategy" appears in the log.
+
+This closes a feedback loop that is one of the most important ideas in agentic AI. A real-world outcome — here the portfolio's actual returns — feeds back into how the agent decides next time. The agent uses the consequences of its own actions to rewrite its own instructions. It is also the reason this project was worth building in a vertical with measurable results: "the portfolio is up 12%" is a signal you can act on, where "the summary looked good" is not.
+
+> Everything else in this course is the agent acting on the world. This is the world acting on the agent.
+
+### Improvement 3: The production frontend
+
+Lab 4's dashboard was a Gradio app: it ran inside the Python process and read `accounts.db` directly. Quick to build, ideal as an internal tool. Production systems are usually arranged the other way round — the backend publishes data over HTTP and a separate web app consumes it — and that is what this lab does.
+
+| | Lab 4: Gradio (`demo/`) | Lab 5: API + SPA (`backend/api.py` + `frontend/`) |
+|---|---|---|
+| **Data access** | Reads `accounts.db` in-process | HTTP JSON from FastAPI |
+| **Language** | Python | TypeScript |
+| **Coupling** | Imports the backend package | Talks only over HTTP |
+| **Deployment** | One process | Two, hostable separately |
+| **Good for** | Internal tools, prototypes, demos | Products, multiple clients, public surfaces |
+| **Build step** | None | `npm install`, `vite build` |
+
+Neither is better. Gradio got the dashboard working in a day; the split version is what you ship. The traders could not care less — they write to a database either way.
+
+#### How it is split
+
+```
+┌─────────────────────┐     writes      ┌──────────────┐     reads     ┌─────────────────┐
+│ trading_floor.py    │ ──────────────► │ accounts.db  │ ◄──────────── │ api.py (FastAPI)│
+│ 4 traders, 6 MCP    │   accounts,     │   SQLite     │               │  4 GET endpoints│
+│ servers, on a timer │   logs          └──────────────┘               └────────┬────────┘
+└─────────────────────┘                                                         │ HTTP /api
+                                                                                ▼
+                                                                    ┌───────────────────────┐
+                                                                    │ frontend/ (Vite + TS) │
+                                                                    │ polls every 2-6s      │
+                                                                    └───────────────────────┘
+```
+
+Three processes that share nothing but a database and an HTTP contract. The engine does not know the API exists. The API does not run agents. The frontend cannot write anything at all.
+
+---
+
+### The API layer: `api.py`
+
+```python
+"""HTTP API over the trading floor, for a separate frontend to consume.
+
+The Gradio dashboard in demo/ reads accounts.db in-process. This serves the same
+data as JSON so a decoupled web frontend can render it. Everything here is
+read-only; the trading floor writes the database out of band.
+"""
+
+from fastapi import FastAPI, HTTPException
+
+from backend import market
+from backend.accounts import Account
+from backend.database import read_log
+from backend.trading_floor import names, lastnames, short_model_names
+
+# Mirrors the log colours in demo/ so the frontend reproduces the same panel.
+LOG_COLORS = {"trace": "#87CEEB", "agent": "#00dddd", "function": "#00dd00",
+              "generation": "#dddd00", "response": "#aa00dd", "account": "#dd0000",
+              "error": "#ff7800"}
+DEFAULT_LOG_COLOR = "#87CEEB"
+
+# The roster comes from trading_floor, so the API and the engine can never
+# disagree about who is on the floor or which model each trader runs.
+roster = [
+    {"name": name, "lastname": lastname, "model_name": model_name}
+    for name, lastname, model_name in zip(names, lastnames, short_model_names)
+]
+roster_by_name = {trader["name"].lower(): trader for trader in roster}
+
+app = FastAPI(title="Trading Floor")
+```
+
+The whole API is four read-only endpoints:
+
+```python
+from backend.api import app
+
+for route in app.routes:
+    methods = getattr(route, "methods", None)
+    if methods and route.path.startswith("/api"):
+        print(sorted(methods), route.path)
+```
+
+```
+['GET'] /api/traders
+['GET'] /api/market
+['GET'] /api/traders/{name}
+['GET'] /api/traders/{name}/logs
+```
+
+| Endpoint | Returns | Polled |
+|---|---|---|
+| `GET /api/traders` | The roster: name, lastname, model | Once, at startup |
+| `GET /api/market` | `{"source": "massive"\|"simulator", "is_market_open": bool}` | Once, at startup |
+| `GET /api/traders/{name}` | Balance, strategy, portfolio value, P&L, holdings, transactions, time series | Every 6s |
+| `GET /api/traders/{name}/logs?last_n=13` | Recent log rows with their colour | Every 2s |
+
+#### The computation the API does
+
+The account stores only `{symbol: quantity}`. Everything a dashboard wants — what a holding is worth now, what it cost, whether it is up — is derived here, which keeps that arithmetic out of every client that renders it:
+
+```python
+def average_cost(account: Account, symbol: str) -> float:
+    """Average price paid across this symbol's buys, for per-holding profit."""
+    # Buys have a positive quantity, sells a negative one, so `quantity > 0`
+    # isolates purchases. A simple average over all buys — good enough for a
+    # dashboard, not a FIFO tax-lot calculation.
+    spend = sum(t.price * t.quantity for t in account.transactions
+                if t.symbol == symbol and t.quantity > 0)
+    bought = sum(t.quantity for t in account.transactions
+                 if t.symbol == symbol and t.quantity > 0)
+    return spend / bought if bought else 0.0
+
+
+def holdings_detail(account: Account) -> list[dict]:
+    """Current holdings enriched with price, market value and unrealised profit."""
+    details = []
+    for symbol, quantity in account.holdings.items():
+        price = market.get_share_price(symbol)      # cached: 1 min live, 1 hour closing
+        cost = average_cost(account, symbol)
+        details.append({
+            "symbol": symbol,
+            "quantity": quantity,
+            "price": price,
+            "avg_cost": cost,
+            "market_value": price * quantity,
+            "unrealized_pnl": (price - cost) * quantity,
+        })
+    return details
+
+
+def require_trader(name: str) -> dict:
+    """Look up a trader by name, case-insensitively, or raise a 404."""
+    # Validated against the roster, not the database — `Account.get()` CREATES on
+    # miss, so an arbitrary path segment would otherwise mint empty accounts.
+    trader = roster_by_name.get(name.lower())
+    if not trader:
+        raise HTTPException(status_code=404, detail=f"Unknown trader {name}")
+    return trader
+```
+
+That the market price lookup is cached matters here: without it, four panels polling every six seconds would hammer the market data API and exhaust a free plan's five-calls-a-minute allowance within seconds.
+
+#### The trader endpoint
+
+```python
+@app.get("/api/traders/{name}")
+def get_trader(name: str) -> dict:
+    """A trader's full state: value, profit, holdings, transactions and history."""
+    trader = require_trader(name)
+    account = Account.get(name)
+    holdings = holdings_detail(account)
+    # Marked to market: cash plus what every holding is worth right now
+    portfolio_value = account.balance + sum(h["market_value"] for h in holdings)
+    return {
+        "name": trader["name"],
+        "lastname": trader["lastname"],
+        "model_name": trader["model_name"],
+        "balance": account.balance,
+        "strategy": account.strategy,           # ← changes when the agent rewrites it
+        "portfolio_value": portfolio_value,
+        "pnl": account.calculate_profit_loss(portfolio_value),
+        "holdings": holdings,
+        "transactions": account.list_transactions(),
+        "time_series": [{"datetime": ts, "value": value}
+                        for ts, value in account.portfolio_value_time_series],
+    }
+
+
+@app.get("/api/traders/{name}/logs")
+def get_trader_logs(name: str, last_n: int = 13) -> list[dict]:
+    """Recent trace and account log lines, oldest first, with their panel colour."""
+    require_trader(name)
+    rows = list(read_log(name, last_n))
+    return [{"datetime": ts, "type": kind, "message": message,
+             "color": LOG_COLORS.get(kind, DEFAULT_LOG_COLOR)}
+            for ts, kind, message in rows]
+```
+
+`strategy` is in the payload precisely because it is not static — it is how the frontend shows the feedback loop from Improvement 2. `time_series` seeds the client's chart with the history already on the account, after which the client appends a point per poll so the line keeps moving while you watch.
+
+---
+
+### The frontend: `frontend/`
+
+A Vite and TypeScript app with one runtime dependency — uPlot for the charts. No framework, which keeps the whole thing readable in an afternoon.
+
+| File | Role |
+|---|---|
+| `src/api.ts` | Typed client: one interface per payload, one function per endpoint |
+| `src/main.ts` | Entry point: build the panels, then poll |
+| `src/state.ts` | Per-trader client state: chart points, previous prices for tick flashes |
+| `src/panel.ts` | One trader's quadrant: header, chart, heatmap, log, recent trades |
+| `src/chart.ts` | uPlot wrapper for the portfolio value line |
+| `src/heatmap.ts` | Holdings tiles, sized by market value, coloured by profit |
+| `src/log.ts` | The activity log, coloured by the server-supplied colour |
+| `src/transactions.ts` | Recent trades, newest first |
+| `src/theme.ts` | Dark/light toggle via a `data-theme` attribute, saved in localStorage |
+| `vite.config.ts` | Dev server and the `/api` proxy |
+
+#### No CORS, because of the proxy
+
+```typescript
+// vite.config.ts
+// The browser only ever talks to the Vite dev server. Calls to /api are proxied
+// to the FastAPI backend, so there is no cross-origin request and no CORS to set up.
+export default defineConfig({
+  server: {
+    port: 5173,
+    proxy: { "/api": { target: "http://127.0.0.1:8000", changeOrigin: true } },
+  },
+  build: { outDir: "dist" },
+});
+```
+
+This is the detail worth stealing. Two servers on two ports is a cross-origin setup, which normally means configuring CORS middleware on the API and getting the preflight right. Proxying `/api` through the dev server instead means the browser sees a single origin and the problem never exists. In production you do the same thing with a reverse proxy in front of both.
+
+#### A typed client, with the contract written down
+
+```typescript
+// src/api.ts — all paths relative, so the proxy does its job
+export interface Holding {
+  symbol: string;
+  quantity: number;
+  price: number;
+  avg_cost: number;
+  market_value: number;
+  unrealized_pnl: number;
+}
+
+async function get<T>(path: string): Promise<T> {
+  const r = await fetch(path);
+  if (!r.ok) throw new Error(`${path} failed: ${r.status}`);
+  return r.json() as Promise<T>;
+}
+
+export function getTrader(name: string): Promise<TraderDetail> {
+  return get(`/api/traders/${encodeURIComponent(name)}`);
+}
+```
+
+The interfaces are the API contract, restated in the client's own language. Change a field name in `api.py` without changing `api.ts` and `tsc` tells you at build time instead of the panel silently rendering `undefined`.
+
+#### Two polling loops, deliberately at different speeds
+
+```typescript
+// src/main.ts
+const DATA_POLL_MS = 6000;   // portfolio, holdings, transactions
+const LOG_POLL_MS = 2000;    // the activity log
+
+async function main(): Promise<void> {
+  await loadMarket();        // once: the live/simulated badge
+  await buildPanels();       // once: a panel per trader from /api/traders
+  await pollData();
+  await pollLogs();
+  setInterval(pollData, DATA_POLL_MS);
+  setInterval(pollLogs, LOG_POLL_MS);
+}
+```
+
+The log is what changes second by second while an agent thinks, so it is polled three times as often as the portfolio. Each loop catches its own errors per trader (`console.error` and carry on), so one failing request does not stop the others or kill the interval. Polling, rather than websockets, because the data is a few KB and arrives on a timer anyway — the simpler mechanism is the right one here.
+
+```typescript
+// src/state.ts — the chart is seeded once from history, then grows live
+recordDetail(detail: TraderDetail): void {
+  this.detail = detail;
+  if (!this.seeded) {
+    this.chart = detail.time_series.map((p) => ({ t: toUnixSeconds(p.datetime), value: p.value }));
+    this.seeded = true;
+  }
+  this.chart.push({ t: Date.now() / 1000, value: detail.portfolio_value });
+  if (this.chart.length > CHART_MAX_POINTS) {
+    this.chart.splice(0, this.chart.length - CHART_MAX_POINTS);
+  }
+}
+```
+
+A capped array is the whole memory management story for a page you might leave open for hours.
+
+#### Touches that make it feel live
+
+- **Price tick flashes** — `state.ts` remembers the previous price per symbol, so `heatmap.ts` can flash a tile green or red for 600ms when it moves.
+- **A leader crown** — `markLeader()` highlights the trader with the highest portfolio value, and deliberately highlights nobody on a tie, so four freshly reset traders at $10,000 do not all light up.
+- **A returns table** — the sidebar ranks traders by percentage return, derived client-side as `pnl / (portfolio_value - pnl)`.
+- **Chart ranging for a single point** — a one-point series would auto-range to a span of years, so `chart.ts` shows a five-minute window until enough points arrive.
+- **The market badge** — "Live market" or "Simulated", from `/api/market`. A chart of simulated prices looks exactly like a chart of real ones, and nobody should have to guess.
+
+---
+
+### Running the whole thing
+
+One-time setup — the frontend is a Node project, and Node is already installed from the labs that used `npx`:
+
+```bash
+cd 6_mcp/frontend
+npm install
+```
+
+Then three terminals:
+
+```bash
+# Terminal 1 — the API
+cd 6_mcp
+uv run uvicorn backend.api:app --port 8000
+# interactive docs at http://localhost:8000/docs
+
+# Terminal 2 — the frontend
+cd 6_mcp/frontend
+npm run dev
+# open http://localhost:5173
+
+# Terminal 3 — the engine, which brings the traders to life
+cd 6_mcp
+uv run -m backend.trading_floor
+```
+
+The four traders appear straight away, reading from the API; they only start *doing* anything once the engine is up.
+
+| Symptom | Fix |
+|---|---|
+| The page is empty | Check the API is running, then reload |
+| Port 8000 is in use | Start the API with `--port 8001` and change 8000 to 8001 in `frontend/vite.config.ts` |
+| Panels render but never change | The engine is not running — that is terminal 3 |
+| "Simulated" badge when you expected live | `MASSIVE_API_KEY` is not reaching the API process; it reads `.env` from where you launched it |
+
+> ### ⚠️ One last reminder to watch your API usage
+> The engine loops every `RUN_EVERY_N_MINUTES`, and each pass is four agents doing real research across six MCP servers. Stop it when you have seen enough.
+
+### Lab 5 at a glance
+
+| Improvement | Where it lives | The idea |
+|---|---|---|
+| **Observability** | `tracers.py` → `logs` table → `/api/traders/{name}/logs` | Plug into the SDK's trace stream and keep the data yourself |
+| **Evaluation and feedback** | `change_strategy` tool + the rebalance prompt | Real outcomes rewrite the agent's own instructions |
+| **Production frontend** | `api.py` + `frontend/` | Publish JSON over HTTP; let any client render it |
+
+Patterns worth carrying forward:
+
+1. **Own your telemetry.** A vendor trace viewer is for debugging. A trace processor writing to your database is what you build products on.
+2. **Derive on the server, render on the client.** Market value, cost basis and log colours are computed once in `api.py` rather than in every client.
+3. **Make the data source visible.** Simulated and live data look identical in a chart; a badge costs one endpoint.
+4. **Read-only is a feature.** The frontend cannot corrupt the trading floor, because there is no write path to corrupt it through.
+5. **Derive the roster from one place.** `api.py` imports `names` from `trading_floor`, so adding a trader grows a panel with no frontend change.
+6. **A dev proxy beats CORS configuration.** One origin in the browser, no preflight, no middleware.
+7. **Poll at the speed of the data.** Logs every 2s, portfolios every 6s, the roster once.
+8. **Close the loop.** The feedback from real results into the agent's own strategy is the difference between an agent that acts and an agent that improves.
+
+### That's the course
+
+Over five labs this went from calling someone else's MCP server in a notebook to an autonomous trading floor: four agents with their own researchers, six MCP servers, persistent memory, self-revising strategies, custom observability, an HTTP API and a live dashboard.
+
+The through-line is that almost none of it required building infrastructure. Memory, web search, a vector database, browser automation, market data — each arrived as a `command`, some `args` and an `env`. What was left to build was the part that was actually yours: the prompts, the tool boundaries, the orchestration choices, and the feedback loop. That is the real lesson of MCP, and it is why the capstone is worth making your own.
+
+---
+
 ## MCP Ecosystem and Marketplaces
 
 ### Major Marketplaces
@@ -1955,6 +2360,10 @@ Following the pattern of `accounts_client.py`, build a custom client for your da
 14. **Pick the orchestrator per decision**: `as_tool` where judgement is needed, a `for` loop where the sequence is already known.
 15. **Build your own observability**: a `TracingProcessor` writing to your database turns vendor traces into a dashboard you control.
 16. **Make failures local**: a trader that catches, logs and moves on keeps the other three trading.
+17. **Close the evaluation loop**: real outcomes feeding back into the agent's own instructions is what separates an agent that acts from an agent that improves.
+18. **Publish data, don't couple to it**: a read-only HTTP layer over the same database lets any client render the system, and none of them can break it.
+19. **Derive on the server**: market value, cost basis and log colours computed once in the API beat the same arithmetic repeated in every client.
+20. **Prototype UI and product UI are different tools**: Gradio got the dashboard working in a day; the API-plus-SPA split is what ships.
 
 ---
 
@@ -1979,6 +2388,7 @@ All Python modules demonstrated in this course are available in the [`./code/`](
 | [`reset.py`](./code/reset.py) | **Lab 4** — creates the four traders and their strategies (run once) |
 | [`trading_floor.py`](./code/trading_floor.py) | **Lab 4** — the engine: four traders, in parallel, on a timer |
 | [`autonomous_traders.py`](./code/autonomous_traders.py) | **Lab 4 as a runnable tour** — every step of the capstone behind a CLI |
+| [`api.py`](./code/api.py) | **Lab 5** — the FastAPI layer: four read-only endpoints over the same accounts and logs |
 
 ### Running the Lab 3 program
 
@@ -2017,6 +2427,24 @@ The modules are the course's `backend` package, flattened: `from traders import 
 
 Start with `tools` to confirm every server installs, then `reset` once, then `trade Warren`. Only `TAVILY_API_KEY` is required; without `MASSIVE_API_KEY` you get simulated prices, and without `PUSHOVER_*` the push tool reports success but nothing arrives.
 
+### Running the Lab 5 API
+
+```bash
+cd code
+uv run uvicorn api:app --port 8000
+```
+
+Then `http://localhost:8000/docs` for FastAPI's interactive docs, or straight to the data:
+
+```bash
+curl localhost:8000/api/traders
+curl localhost:8000/api/market
+curl localhost:8000/api/traders/Warren
+curl "localhost:8000/api/traders/Warren/logs?last_n=20"
+```
+
+Launch it from the directory holding `accounts.db` so it reads the same database the engine writes. The course's TypeScript frontend lives in `6_mcp/frontend/` and expects the API on port 8000 — see [the Lab 5 section](#the-frontend-frontend) for its structure and the Vite proxy that avoids CORS.
+
 ---
 
 ## Source & References
@@ -2041,3 +2469,10 @@ Start with `tools` to confirm every server installs, then `reset` once, then `tr
 - **Agents as tools**: [openai.github.io/openai-agents-python/tools/#agents-as-tools](https://openai.github.io/openai-agents-python/tools/#agents-as-tools)
 - **Tracing processors**: [openai.github.io/openai-agents-python/tracing](https://openai.github.io/openai-agents-python/tracing/) — the `TracingProcessor` interface behind `LogTracer`
 - **Gradio**: [gradio.app](https://www.gradio.app) — the dashboard in `demo/ui.py`
+
+### Lab 5 — shipping it
+- **FastAPI**: [fastapi.tiangolo.com](https://fastapi.tiangolo.com) — the API layer, with `/docs` for free
+- **Uvicorn**: [uvicorn.org](https://www.uvicorn.org) — the ASGI server that runs it
+- **Vite**: [vite.dev](https://vite.dev) — dev server, the `/api` proxy, and the production build
+- **uPlot**: [github.com/leeoniya/uPlot](https://github.com/leeoniya/uPlot) — the portfolio charts, the frontend's only runtime dependency
+- **Vite server proxy options**: [vite.dev/config/server-options#server-proxy](https://vite.dev/config/server-options#server-proxy) — how one origin replaces CORS configuration
